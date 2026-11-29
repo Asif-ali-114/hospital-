@@ -1,0 +1,33 @@
+.lifeline-map-marker {
+  display: flex;
+  width: 30px;
+  height: 30px;
+  align-items: center;
+  justify-content: center;
+  border: 2px solid #fff;
+  border-radius: 50%;
+  background: var(--marker-color);
+  box-shadow: 0 1px 5px rgb(15 23 42 / 35%);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 800;
+}
+
+.lifeline-map-marker-pulse {
+  animation: lifeline-marker-pulse 1.6s ease-out infinite;
+}
+
+@keyframes lifeline-marker-pulse {
+  0% { box-shadow: 0 0 0 0 rgb(220 38 38 / 55%); }
+  70% { box-shadow: 0 0 0 10px rgb(220 38 38 / 0%); }
+  100% { box-shadow: 0 0 0 0 rgb(220 38 38 / 0%); }
+}
+
+.lifeline-critical-arrival {
+  animation: lifeline-critical-highlight 2.4s ease-out 1;
+}
+
+@keyframes lifeline-critical-highlight {
+  0%, 100% { background-color: #fef2f2; }
+  35% { background-color: #fecaca; }
+}

@@ -1,0 +1,73 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+    function me() { return get(/databases/$(database)/documents/users/$(request.auth.uid)).data; }
+    function role() { return signedIn() ? me().get('role', '') : ''; }
+    function isAdmin() { return role() == 'admin'; }
+    function isHospital() { return role() == 'hospital'; }
+    function myHospital() { return me().get('hospital_id', me().get('hospitalId', '')); }
+    // Does this document belong to the signed-in staff member's hospital?
+    function ownHospitalDoc(d) {
+      return isHospital() && myHospital() != '' &&
+        d.get('assignedHospitalId', d.get('hospital_id', d.get('hospitalId', ''))) == myHospital();
+    }
+
+    match /users/{uid} {
+      allow read: if signedIn() && (request.auth.uid == uid || isAdmin() ||
+                     resource.data.get('email', '') == request.auth.token.email);
+      allow create, delete: if isAdmin();
+      // users may update their own profile but never promote themselves
+      allow update: if isAdmin() || (request.auth.uid == uid &&
+        !request.resource.data.diff(resource.data).affectedKeys().hasAny(['role', 'hospital_id', 'hospitalId', 'status']));
+    }
+
+    match /hospitals/{id} {
+      allow read: if signedIn();
+      allow create, delete: if isAdmin();
+      allow update: if isAdmin() || (isHospital() && (id == myHospital() || resource.data.get('id', '') == myHospital()));
+    }
+
+    match /patients/{id} {
+      allow read: if isAdmin() || isHospital() || role() == 'driver';
+      allow create: if signedIn();
+      allow update: if isAdmin() || ownHospitalDoc(resource.data) || role() == 'driver';
+      allow delete: if isAdmin();
+    }
+
+    match /ambulances/{id} {
+      allow read: if isAdmin() || isHospital() || role() == 'driver';
+      allow create, delete: if isAdmin();
+      allow update: if isAdmin() || isHospital() || role() == 'driver';
+    }
+
+    match /blood_banks/{id} {
+      allow read: if isAdmin() || isHospital();
+      allow create, delete: if isAdmin();
+      allow update: if isAdmin() || ownHospitalDoc(resource.data);
+    }
+
+    match /blood_requests/{id} {
+      allow read: if signedIn();
+      allow create: if isAdmin() || isHospital();
+      allow update: if isAdmin() || ownHospitalDoc(resource.data) ||
+        (role() == 'donor' && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['responses']));
+      allow delete: if isAdmin() || ownHospitalDoc(resource.data);
+    }
+
+    match /notifications/{id} {
+      allow read: if isAdmin() || isHospital() || (signedIn() && resource.data.get('scope', '') == role());
+      allow create: if isAdmin() || isHospital();
+      allow update: if isAdmin() || isHospital();
+    }
+
+    match /ai_predictions/{id} {
+      allow read, create: if isAdmin() || isHospital();
+    }
+
+    match /ambulance_drivers/{id} { allow read: if isAdmin() || isHospital(); }
+    match /emergency_requests/{id} { allow read: if isAdmin() || isHospital(); allow create: if signedIn(); allow update: if isAdmin() || isHospital(); }
+    match /system_alerts/{id} { allow read: if isAdmin(); }
+  }
+}

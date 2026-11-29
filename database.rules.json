@@ -1,0 +1,10 @@
+{
+  "rules": {
+    "ambulance_locations": {
+      ".read": "auth != null",
+      "$ambulanceId": {
+        ".write": "auth != null && (auth.token.role === 'driver' || auth.token.role === 'admin')"
+      }
+    }
+  }
+}
