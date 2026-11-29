@@ -16,6 +16,30 @@ python app.py                   # http://localhost:5000
 ```
 Deploy security rules: `firebase deploy --only firestore:rules,database`.
 
+## Deployment
+
+For local development and a production build:
+
+```bash
+npm install
+npm run dev
+npm run build
+```
+
+`npm run build` uses `vite.config.js` and writes the production site to `dist/`. The `vercel.json` rewrite serves the SPA entry point for routes such as `/dashboard`; Vercel checks for matching static files before applying rewrites, so built assets continue to be served normally. The app uses `BrowserRouter`, which works with this fallback.
+
+In Vercel, use the **Vite** framework preset, build command `npm run build`, and output directory `dist`. Set only the optional `VITE_` variables needed for integrations:
+
+| Variable | Required for portal to load? | Purpose |
+|---|---|---|
+| `VITE_AI_API_URL` | No | Backend base URL for AI predictions. |
+| `VITE_NOTIFY_API_URL` | No | Backend base URL for external notifications. |
+| `VITE_GOOGLE_MAPS_API_KEY` | No | Enables interactive Google Maps features. |
+| `VITE_FIREBASE_VAPID_KEY` | No | Enables browser push notifications. |
+| `VITE_RTDB_LOCATION_PATH` | No | Realtime Database GPS path; defaults to `ambulance_locations`. |
+
+`VITE_` values are included in browser code. Do not put service-account credentials or other server secrets in Vercel client-side environment variables.
+
 ## What the portal does now
 | Area | Feature |
 |---|---|
