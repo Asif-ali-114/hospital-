@@ -18,7 +18,8 @@ export default function IncomingPatients() {
   const [loadError, setLoadError] = useState(null);
   const [patients, setPatients] = useState([]);
   const [query, setQuery] = useState('');
-  const [statusFilter, setStatusFilter] = useState('all');
+  const [statusFilter, setStatusFilter] = useState('incoming');
+  const [severityFilter, setSeverityFilter] = useState('all');
   const [selected, setSelected] = useState(null);
 
   const [bloodReqs, setBloodReqs] = useState([]);
@@ -40,15 +41,19 @@ export default function IncomingPatients() {
     return unsub;
   }, [selectedHospitalId]);
 
-  const selectedPatient = selected ? patients.find((patient) => patient.id === selected.id) || null : null;
+  const selectedPatient = selected
+    ? patients.find((patient) => patient.docId === selected.docId || patient.id === selected.id) || null
+    : null;
 
   const filtered = useMemo(() => {
     return patients.filter((p) => {
       const matchesQuery = !query || (p.name || '').toLowerCase().includes(query.toLowerCase()) || (p.id || '').toLowerCase().includes(query.toLowerCase());
       const matchesStatus = statusFilter === 'all' || p.status === statusFilter;
-      return matchesQuery && matchesStatus;
+      const matchesSeverity = severityFilter === 'all'
+        || (p.severity || '').toLowerCase() === severityFilter;
+      return matchesQuery && matchesStatus && matchesSeverity;
     }).sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
-  }, [patients, query, statusFilter]);
+  }, [patients, query, statusFilter, severityFilter]);
 
   const quickAccept = async (p) => {
     try { await acceptPatient(p); toast.success(`${p.name} accepted. Driver notified.`); }
@@ -71,10 +76,16 @@ export default function IncomingPatients() {
           <Input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search by patient name or ID…" className="pl-9" />
         </div>
         <Select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} className="sm:w-56">
-          <option value="all">All statuses</option>
+          <option value="all">All status records</option>
           {['incoming', 'arrived', 'admitted', 'emergency_treatment', 'icu', 'discharged', 'cancelled'].map((s) => (
             <option key={s} value={s}>{s.replace(/_/g, ' ')}</option>
           ))}
+        </Select>
+        <Select value={severityFilter} onChange={(e) => setSeverityFilter(e.target.value)} className="sm:w-44">
+          <option value="all">All severity</option>
+          <option value="critical">Critical</option>
+          <option value="serious">Serious</option>
+          <option value="stable">Stable</option>
         </Select>
       </div>
 

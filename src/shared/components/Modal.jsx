@@ -1,33 +1,67 @@
 import { X, AlertTriangle } from 'lucide-react';
-import { useEffect } from 'react';
+import { createPortal } from 'react-dom';
+import { useEffect, useId, useRef } from 'react';
 import Button from './Button';
 
 export function Modal({ open, onClose, title, children, footer, size = 'md' }) {
+  const titleId = useId();
+  const onCloseRef = useRef(onClose);
+  const dialogRef = useRef(null);
+
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
+
   useEffect(() => {
     if (!open) return;
-    const onKey = (e) => e.key === 'Escape' && onClose?.();
+    const previousOverflow = document.body.style.overflow;
+    const appRoot = document.getElementById('root');
+    const wasInert = appRoot?.inert;
+    const previousFocus = document.activeElement;
+    const onKey = (e) => e.key === 'Escape' && onCloseRef.current?.();
     window.addEventListener('keydown', onKey);
     document.body.style.overflow = 'hidden';
-    return () => { window.removeEventListener('keydown', onKey); document.body.style.overflow = ''; };
-  }, [open, onClose]);
+    if (appRoot) appRoot.inert = true;
+    dialogRef.current?.focus();
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      document.body.style.overflow = previousOverflow;
+      if (appRoot) appRoot.inert = wasInert;
+      previousFocus?.focus?.();
+    };
+  }, [open]);
 
   if (!open) return null;
   const widths = { sm: 'max-w-sm', md: 'max-w-lg', lg: 'max-w-2xl', xl: 'max-w-4xl' };
 
-  return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-      <div className="absolute inset-0 bg-black/40" onClick={onClose} />
-      <div className={`relative bg-white rounded-2xl shadow-xl w-full ${widths[size]} max-h-[90vh] flex flex-col`}>
-        <div className="flex items-center justify-between px-5 sm:px-6 py-4 border-b border-lifeline-border shrink-0">
-          <h3 className="font-bold text-lg text-lifeline-ink">{title}</h3>
-          <button onClick={onClose} className="text-slate-400 hover:text-slate-600 p-1 rounded-lg hover:bg-slate-100">
+  return createPortal(
+    <div className="fixed inset-0 z-[2000] flex items-center justify-center p-4">
+      <button
+        type="button"
+        aria-label="Close dialog"
+        className="absolute inset-0 cursor-default bg-black/40"
+        onClick={onClose}
+      />
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={title ? titleId : undefined}
+        aria-label={title ? undefined : 'Confirmation dialog'}
+        tabIndex={-1}
+        ref={dialogRef}
+        className={`relative z-[2001] flex max-h-[90vh] w-full flex-col rounded-2xl bg-white shadow-xl ${widths[size]}`}
+      >
+        <div className="flex shrink-0 items-center justify-between border-b border-lifeline-border px-5 py-4 sm:px-6">
+          <h3 id={titleId} className="text-lg font-bold text-lifeline-ink">{title}</h3>
+          <button type="button" aria-label="Close dialog" onClick={onClose} className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600">
             <X size={20} />
           </button>
         </div>
         <div className="px-5 sm:px-6 py-5 overflow-y-auto">{children}</div>
-        {footer && <div className="px-5 sm:px-6 py-4 border-t border-lifeline-border flex justify-end gap-2 shrink-0">{footer}</div>}
+        {footer && <div className="flex shrink-0 justify-end gap-2 border-t border-lifeline-border px-5 py-4 sm:px-6">{footer}</div>}
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }
 

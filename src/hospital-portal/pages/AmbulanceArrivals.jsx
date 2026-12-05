@@ -15,8 +15,8 @@ import { haversineKm } from '../../shared/utils/geo';
 import { formatEta, getArrivalEta } from '../../shared/utils/eta';
 import { timeAgo } from '../../shared/utils/format';
 
-const STATUSES = ['available', 'assigned', 'en_route', 'at_hospital', 'returning', 'offline'];
-const COLOR = { available: '#059669', assigned: '#2563eb', en_route: '#d97706', at_hospital: '#7c3aed', returning: '#64748b', offline: '#94a3b8' };
+const STATUSES = ['available', 'assigned', 'en_route', 'at_patient', 'at_hospital', 'returning', 'completed', 'offline'];
+const COLOR = { available: '#059669', assigned: '#2563eb', en_route: '#d97706', at_patient: '#ea580c', at_hospital: '#7c3aed', returning: '#64748b', completed: '#475569', offline: '#94a3b8' };
 
 function getAmbulanceEtaLabel(ambulance, hospitalPoint) {
   const distance = hospitalPoint && !ambulance.locationStale
@@ -57,6 +57,10 @@ export default function AmbulanceArrivals() {
       title: a.locationStale
         ? `${a.id} · Last seen ${a.lastSeenMinutes == null ? 'time unknown' : `${a.lastSeenMinutes} min ago`}`
         : `${a.id} · ${a.status.replace(/_/g, ' ')}`,
+      ambulance: true,
+      moving: true,
+      heading: a.heading,
+      updatedAt: a.lastUpdated,
     })),
   ], [rows, hospitalPoint, hospital?.name]);
 
@@ -170,6 +174,10 @@ export default function AmbulanceArrivals() {
                   title: routeAmb.locationStale
                     ? `Last seen ${routeAmb.lastSeenMinutes == null ? 'time unknown' : `${routeAmb.lastSeenMinutes} min ago`}`
                     : routeAmb.id,
+                  ambulance: true,
+                  moving: true,
+                  heading: routeAmb.heading,
+                  updatedAt: routeAmb.lastUpdated,
                 }] : []),
                 ...(hospitalPoint ? [{ id: 'hospital', ...hospitalPoint, label: 'H', color: '#dc2626', title: hospital?.name }] : []),
               ]}

@@ -22,6 +22,14 @@ function storeSelection(id) {
   }
 }
 
+function clearStoredSelection() {
+  try {
+    localStorage.removeItem(STORAGE_KEY);
+  } catch {
+    // Storage can be unavailable in private browsing.
+  }
+}
+
 export function SelectedHospitalProvider({ children }) {
   const { user } = useAuth();
   const [hospitals, setHospitals] = useState(null);
@@ -48,10 +56,11 @@ export function SelectedHospitalProvider({ children }) {
         const own = list.find((hospital) =>
           [hospital.docId, hospital.id, hospital.recordId].some((id) => id === user?.hospitalId),
         );
-        const initial = saved || own || list[0] || null;
+        const initial = saved || own || null;
         const canonicalId = initial?.docId || null;
         setSelectedHospitalId(canonicalId);
         if (canonicalId) storeSelection(canonicalId);
+        else clearStoredSelection();
       } catch (loadError) {
         requestStarted.current = false;
         console.error('[data] Failed to load Firestore collection "hospitals".', loadError);
@@ -63,7 +72,7 @@ export function SelectedHospitalProvider({ children }) {
     });
     requestInFlight.current = request;
     return request;
-  }, [user?.hospitalId]);
+  }, [user]);
 
   useEffect(() => {
     if (user?.uid) loadHospitals();

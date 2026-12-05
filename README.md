@@ -34,7 +34,7 @@ In Vercel, use the **Vite** framework preset, build command `npm run build`, and
 |---|---|---|
 | `VITE_AI_API_URL` | No | Backend base URL for AI predictions. |
 | `VITE_NOTIFY_API_URL` | No | Backend base URL for external notifications. |
-| `VITE_GOOGLE_MAPS_API_KEY` | No | Enables interactive Google Maps features. |
+| `VITE_GOOGLE_MAPS_API_KEY` | No | Enables interactive Google Maps and Google Directions road routes; enable Maps JavaScript API and Directions API. |
 | `VITE_FIREBASE_VAPID_KEY` | No | Enables browser push notifications. |
 | `VITE_RTDB_LOCATION_PATH` | No | Realtime Database GPS path; defaults to `ambulance_locations`. |
 
@@ -55,7 +55,7 @@ In Vercel, use the **Vite** framework preset, build command `npm run build`, and
 ## Honest notes
 - **AI is a rule-based baseline**, clearly labelled as such in the UI and API (`method` field). It is not a trained model.
   Replace `/predict` internals with your trained models; the request/response shape can stay the same.
-- **Maps / push / SMS / email** switch on only when their env vars are set; otherwise the UI degrades gracefully
+- **Live ambulance map** interpolates received GPS positions locally in the browser. Road geometry and driving ETA use Google Directions when `VITE_GOOGLE_MAPS_API_KEY` is configured; without it, the map clearly reports that a road route is unavailable rather than drawing a straight line. **Push / SMS / email** switch on only when their env vars are set; otherwise the UI degrades gracefully
   (maps fall back to "Open in Google Maps" links).
 - **Driver App contract** — write GPS to Realtime DB: `/ambulance_locations/<ambulanceId> = { lat, lng, heading?, updated_at? }`.
   Give drivers a custom claim `role: "driver"` (see `database.rules.json`).

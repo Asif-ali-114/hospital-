@@ -4,7 +4,7 @@ import { Modal } from '../../shared/components/Modal';
 import Button from '../../shared/components/Button';
 import { Input, Select } from '../../shared/components/Field';
 import { useToast } from '../../shared/context/ToastContext';
-import { dbUpdate } from '../../shared/data/db';
+import { dbUpdate, dbAllocatePatientBed } from '../../shared/data/db';
 import { createNotification } from '../../shared/data/notify';
 import { haversineKm } from '../../shared/utils/geo';
 import { formatEta, getArrivalEta, getDistanceEta } from '../../shared/utils/eta';
@@ -214,7 +214,17 @@ export default function IncomingPatientModal({
               <option value="general">General</option>
             </Select>
             <Input value={bedNumber} onChange={(event) => setBedNumber(event.target.value)} placeholder="Enter available bed number" aria-label="Bed number" />
-            <Button size="sm" loading={busy} disabled={!canAssignBed} onClick={() => appendAction(`Bed assigned: ${bedType} ${bedNumber.trim()}`, { assignedBed: `${bedType}: ${bedNumber.trim()}`, status: 'admitted' })}>Assign bed</Button>
+            <Button size="sm" loading={busy} disabled={!canAssignBed} onClick={async () => {
+              setBusy(true);
+              try {
+                await dbAllocatePatientBed(patient.docId || patient.id, hospital?.docId || patient.assignedHospitalId, bedNumber.trim(), bedType);
+                toast.success(`Bed ${bedNumber.trim()} assigned and patient admitted.`);
+              } catch (error) {
+                toast.error(actionErrorMessage(error, 'Could not allocate the bed.'));
+              } finally {
+                setBusy(false);
+              }
+            }}>Assign bed</Button>
           </div>
           {availableBeds <= 0 && <p className="text-xs font-semibold text-red-700">No available beds are recorded for this hospital.</p>}
         </section>

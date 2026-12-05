@@ -1,4 +1,4 @@
-import { dbUpdate, dbAdjustHospital } from '../shared/data/db';
+import { dbUpdate, dbAdjustHospital, dbAllocatePatientBed } from '../shared/data/db';
 import { createNotification } from '../shared/data/notify';
 
 const tl = (p, event) => [...(p.timeline || []), { ts: new Date().toISOString(), event }];
@@ -36,8 +36,7 @@ export async function markArrived(p) {
 }
 
 export async function assignBed(p, bed) {
-  if (!p.assignedBed) await dbAdjustHospital(p.assignedHospitalId, { availableBeds: -1 });
-  await dbUpdate('patients', p.id, { assignedBed: bed, status: 'admitted', timeline: tl(p, `Assigned bed ${bed}`) });
+  await dbAllocatePatientBed(p.docId || p.id, p.assignedHospitalId, bed, 'general');
   await notifyCase(p, `${p.name} admitted to bed ${bed}.`, 'patient_admitted');
 }
 

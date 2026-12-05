@@ -40,7 +40,13 @@ export function useFleet(hospitalId) {
     const u2 = dbSubscribe('patients', (l, err) => {
       update({ patientError: err || null, patients: err ? [] : l || [] });
     }, hospitalId);
-    const u3 = subscribeAmbulanceLocations(setLocs);
+    const u3 = subscribeAmbulanceLocations((next, locationError) => {
+      if (locationError) {
+        console.error('[data] Ambulance GPS listener failed; keeping last known coordinates.', locationError);
+        return;
+      }
+      setLocs((current) => ({ ...current, ...(next || {}) }));
+    });
     return () => { u1(); u2(); u3(); };
   }, [hospitalId]);
 

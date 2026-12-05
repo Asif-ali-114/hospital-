@@ -143,9 +143,11 @@ function pick(data, ...keys) {
 function mapAmbulanceStatus(status) {
   const s = asString(status).toLowerCase();
   if (['dispatched', 'enroute', 'en-route', 'on_the_way', 'on-the-way', 'in_transit'].includes(s)) return 'en_route';
-  if (s === 'busy' || s === 'on_scene' || s === 'on-scene') return 'assigned';
+  if (['busy', 'assigned'].includes(s)) return 'assigned';
+  if (['on_scene', 'on-scene', 'at_patient', 'at-patient', 'picking_up', 'picking-up'].includes(s)) return 'at_patient';
+  if (['to_hospital', 'to-hospital', 'returning_with_patient'].includes(s)) return 'en_route';
   if (s === 'maintenance' || s === 'inactive') return 'offline';
-  if (['available', 'assigned', 'en_route', 'at_hospital', 'returning', 'offline'].includes(s)) return s;
+  if (['available', 'assigned', 'en_route', 'at_patient', 'at_hospital', 'returning', 'completed', 'offline'].includes(s)) return s;
   return s || 'available';
 }
 
@@ -276,6 +278,11 @@ function mapPatient(id, data) {
   const rawSeverity = asString(pick(data, 'severity', 'triage_severity'), '').toLowerCase();
   const rawStatus = asString(pick(data, 'status'), '').toLowerCase();
   const rawEta = pick(data, 'eta', 'eta_minutes');
+  const vitals = data.vitals && typeof data.vitals === 'object'
+    ? data.vitals
+    : data.vital_signs && typeof data.vital_signs === 'object'
+      ? data.vital_signs
+      : null;
   return {
     ...data,
     id: recordId,
@@ -283,7 +290,16 @@ function mapPatient(id, data) {
     recordId,
     name: asString(pick(data, 'name', 'full_name', 'fullName', 'patientName'), 'Unknown patient'),
     age: asNumber(pick(data, 'age'), null),
+    gender: asString(pick(data, 'gender', 'sex')),
     emergencyType: asString(pick(data, 'emergencyType', 'emergency_type', 'condition', 'symptoms'), 'Emergency'),
+    symptoms: asString(pick(data, 'symptoms', 'reported_symptoms')),
+    notes: asString(pick(data, 'notes', 'note')),
+    vitals: vitals || {
+      heartRate: pick(data, 'heartRate', 'heart_rate'),
+      bloodPressure: pick(data, 'bloodPressure', 'blood_pressure'),
+      spo2: pick(data, 'spo2', 'oxygen_saturation'),
+      temperature: pick(data, 'temperature'),
+    },
     severity: rawSeverity || 'moderate',
     severityProvided: Boolean(rawSeverity),
     bloodGroup: asString(pick(data, 'bloodGroup', 'blood_group', 'blood_type')),
@@ -1010,6 +1026,68 @@ export async function dbAdjustHospital(id, deltas) {
   });
 }
 
+// Atomically allocate a bed and admit a patient. Repeated calls for the same
+// patient and bed are idempotent and never decrement the counter twice.
+export async function dbAllocatePatientBed(patientId, hospitalId, bedId, bedType = 'general') {
+  if (!bedId?.trim()) throw new Error('Enter a bed number first.');
+  const patientRef = await findDoc('patients', patientId);
+  const hospitalRef = await findDoc('hospitals', hospitalId);
+  if (!patientRef) throw new Error('Patient record not found.');
+  if (!hospitalRef) throw new Error('Hospital record not found.');
+
+  return runTransaction(db, async (tx) => {
+    const patientSnap = await tx.get(patientRef.ref);
+    const hospitalSnap = await tx.get(hospitalRef.ref);
+    if (!patientSnap.exists() || !hospitalSnap.exists()) throw new Error('Allocation record unavailable.');
+
+    const patient = patientSnap.data() || {};
+    const hospital = mapHospital(hospitalSnap.id, hospitalSnap.data() || {});
+    const normalizedType = String(bedType).toLowerCase();
+    const field = normalizedType === 'icu'
+      ? 'available_icu_beds'
+      : normalizedType === 'ventilator'
+        ? 'available_ventilators'
+        : 'beds_available';
+    const available = normalizedType === 'icu'
+      ? hospital.availableIcuBeds
+      : normalizedType === 'ventilator'
+        ? hospital.availableVentilators
+        : hospital.availableBeds;
+    const existingBed = pick(patient, 'assignedBed', 'assigned_bed');
+
+    if (existingBed === bedId && mapPatientStatus(patient) === 'admitted') {
+      return mapPatient(patientSnap.id, patient);
+    }
+    if (available <= 0) throw new Error(`No available ${normalizedType === 'general' ? 'beds' : `${normalizedType} capacity`}.`);
+
+    const timeline = Array.isArray(patient.timeline) ? patient.timeline : [];
+    tx.update(hospitalSnap.ref, {
+      [field]: String(Math.max(0, available - 1)),
+      updated_at: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    });
+    tx.update(patientSnap.ref, {
+      status: 'admitted',
+      assignedBed: bedId,
+      assigned_bed: bedId,
+      ...(normalizedType === 'icu' ? { assignedICU: true, assigned_icu: true } : {}),
+      ...(normalizedType === 'ventilator'
+        ? { assignedVentilator: true, assigned_ventilator: true }
+        : {}),
+      timeline: [...timeline, { ts: new Date().toISOString(), event: `Assigned ${normalizedType} bed ${bedId}; admitted` }],
+      updated_at: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    });
+
+    return mapPatient(patientSnap.id, {
+      ...patient,
+      status: 'admitted',
+      assignedBed: bedId,
+      assigned_bed: bedId,
+    });
+  });
+}
+
 // Idempotent write used for de-duplicated auto alerts (same key => same doc).
 export async function dbCreateOnce(collectionName, key, payload) {
   const ref = doc(db, firestoreName(collectionName), key);
@@ -1043,6 +1121,6 @@ export function subscribeAmbulanceLocations(callback) {
       });
       callback(out);
     },
-    () => callback({}),
+    (error) => callback(null, error),
   );
 }
