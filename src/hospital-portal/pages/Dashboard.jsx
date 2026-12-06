@@ -14,7 +14,17 @@ import { normalizeSeverity, severityLabel, severityRank } from '../../shared/uti
 import { forecastDemand } from '../../shared/utils/analytics';
 import { getBloodStatus } from '../../shared/data/bloodGroups';
 import IncomingPatientModal from '../components/IncomingPatientModal';
+import IncomingPatientDecisionPanel from '../components/IncomingPatientDecisionPanel';
 import Button from '../../shared/components/Button';
+import { createNotification } from '../../shared/data/notify';
+import { dbRecordPatientDecision } from '../../shared/data/db';
+import {
+  AUTO_DECISION_DELAY_MS,
+  decisionTriggerStatus,
+  getBedPreferenceOrder,
+  getDecisionResult,
+  isRecentPatient,
+} from '../utils/hospitalDecision';
 
 const LiveHospitalMap = lazy(() => import('../components/LiveHospitalMap'));
 
@@ -34,8 +44,37 @@ export default function HospitalDashboard() {
   const { loading: fleetLoading, error: fleetError, fleet, mine, patients } = useFleet(selectedHospitalId);
   const [activeIncoming, setActiveIncoming] = useState(null);
   const [newCriticalIds, setNewCriticalIds] = useState([]);
+  const [decisionCountdowns, setDecisionCountdowns] = useState({});
+  const [decisionBusyIds, setDecisionBusyIds] = useState(() => new Set());
+  const [decisionErrors, setDecisionErrors] = useState({});
+  const [decisionOverrides, setDecisionOverrides] = useState({});
   const seenCriticalRef = useRef(new Set());
   const highlightTimersRef = useRef(new Map());
+  const autoDecisionTimersRef = useRef(new Map());
+  const autoDecisionAttemptedRef = useRef(new Set());
+  const manualDecisionActionRef = useRef(new Set());
+  const busyDecisionIdsRef = useRef(new Set());
+  const selectedHospitalDocIdRef = useRef(null);
+
+  const decisionKey = useCallback((patient) => (
+    `${selectedHospitalId}:${patient?.docId || patient?.id}`
+  ), [selectedHospitalId]);
+
+  const clearAutoDecision = useCallback((key) => {
+    const scheduled = autoDecisionTimersRef.current.get(key);
+    if (scheduled) clearTimeout(scheduled.timeoutId);
+    autoDecisionTimersRef.current.delete(key);
+    setDecisionCountdowns((current) => {
+      if (!(key in current)) return current;
+      const next = { ...current };
+      delete next[key];
+      return next;
+    });
+  }, []);
+
+  useEffect(() => {
+    selectedHospitalDocIdRef.current = hospital?.docId || null;
+  }, [hospital?.docId]);
 
   useEffect(() => {
     const hospitalUnsubscribe = dbSubscribe('hospitals', (list, err) => {
@@ -79,18 +118,190 @@ export default function HospitalDashboard() {
       || [ambulance.id, ambulance.docId, ambulance.registrationNumber].includes(patient.ambulanceId)
     )) || null;
   }, [fleet]);
-  const firstIncomingAmbulance = incoming.length ? incomingAmbulance(incoming[0]) : null;
-  const firstIncomingEta = incoming.length
-    ? getDistanceEta(
-      incoming[0].eta,
-      firstIncomingAmbulance?.eta,
-      firstIncomingAmbulance?.locationStale ? null : firstIncomingAmbulance,
-      hospital,
-    )
-    : null;
   const openIncoming = useCallback((patient, ambulance = incomingAmbulance(patient)) => {
     if (patient) setActiveIncoming({ patient, ambulance });
   }, [incomingAmbulance]);
+
+  const runPatientDecision = useCallback(async (patient, action, decisionBy = 'staff') => {
+    if (!patient || !hospital?.docId || hospital.docId !== selectedHospitalId) return;
+    const key = decisionKey(patient);
+    if (busyDecisionIdsRef.current.has(key)) return;
+    if (patient.assignedHospitalId !== selectedHospitalId) {
+      setDecisionErrors((current) => ({ ...current, [key]: 'This patient is assigned to a different hospital.' }));
+      return;
+    }
+    if (decisionBy === 'staff') {
+      manualDecisionActionRef.current.add(key);
+      clearAutoDecision(key);
+    }
+    busyDecisionIdsRef.current.add(key);
+    setDecisionBusyIds((current) => new Set(current).add(key));
+    setDecisionErrors((current) => {
+      const next = { ...current };
+      delete next[key];
+      return next;
+    });
+    try {
+      const result = await dbRecordPatientDecision(
+        patient.docId || patient.id,
+        hospital.docId,
+        {
+          action,
+          decisionBy,
+          preferredBedTypes: action === 'accept'
+            ? getBedPreferenceOrder(patient.severityProvided ? patient.severity : null)
+            : [],
+        },
+      );
+      if (!result.applied) {
+        setDecisionOverrides((current) => ({
+          ...current,
+          [key]: {
+            hospitalDecision: result.hospitalDecision,
+            decisionBy: result.decisionBy,
+            decisionReason: result.decisionReason,
+            bedType: result.bedType,
+            bedLabel: result.bedLabel,
+          },
+        }));
+        toast.info('This patient already has a hospital decision.');
+        return;
+      }
+      const decisionReason = result.hospitalDecision.endsWith('rejected')
+        ? 'No bed available'
+        : decisionBy === 'auto' ? 'Accepted automatically based on bed availability' : 'Accepted by hospital staff';
+      setDecisionOverrides((current) => ({
+        ...current,
+        [key]: {
+          hospitalDecision: result.hospitalDecision,
+          decisionBy,
+          decisionReason,
+          bedType: result.bedType,
+          bedLabel: result.bedLabel,
+        },
+      }));
+      const patientResult = getDecisionResult({
+        ...patient,
+        hospitalDecision: result.hospitalDecision,
+        decisionBy,
+        decisionReason,
+        bedType: result.bedType,
+      });
+      toast.success(patientResult?.message || 'Hospital decision saved.');
+    } catch (error) {
+      const message = String(error?.code || '').endsWith('permission-denied')
+        ? 'Your account is not allowed to save this action'
+        : error?.message || 'Could not save the hospital decision.';
+      setDecisionErrors((current) => ({ ...current, [key]: message }));
+      toast.error(message);
+    } finally {
+      busyDecisionIdsRef.current.delete(key);
+      setDecisionBusyIds((current) => {
+        const next = new Set(current);
+        next.delete(key);
+        return next;
+      });
+    }
+  }, [clearAutoDecision, decisionKey, hospital, selectedHospitalId, toast]);
+
+  const notifyPatientTeam = useCallback(async (patient) => {
+    if (!patient || !hospital?.docId || hospital.docId !== selectedHospitalId) return;
+    const key = decisionKey(patient);
+    if (busyDecisionIdsRef.current.has(key)) return;
+    if (patient.assignedHospitalId !== selectedHospitalId) {
+      setDecisionErrors((current) => ({ ...current, [key]: 'This patient is assigned to a different hospital.' }));
+      return;
+    }
+    manualDecisionActionRef.current.add(key);
+    clearAutoDecision(key);
+    busyDecisionIdsRef.current.add(key);
+    setDecisionBusyIds((current) => new Set(current).add(key));
+    setDecisionErrors((current) => {
+      const next = { ...current };
+      delete next[key];
+      return next;
+    });
+    try {
+      await createNotification({
+        scope: 'hospital',
+        type: 'incoming_patient',
+        severity: patient.severity || 'moderate',
+        message: `Prepare for incoming patient ${patient.name && patient.name !== 'Unknown patient' ? patient.name : patient.id}.`,
+        hospital_id: hospital.docId,
+        patient_id: patient.docId || patient.id,
+      }, `incoming-team-${String(hospital.docId).replace(/[^\w-]/g, '_')}-${String(patient.docId || patient.id).replace(/[^\w-]/g, '_')}`);
+      toast.success('Emergency team notification recorded.');
+    } catch (error) {
+      const message = String(error?.code || '').endsWith('permission-denied')
+        ? 'Your account is not allowed to save this action'
+        : error?.message || 'Could not notify the emergency team.';
+      setDecisionErrors((current) => ({ ...current, [key]: message }));
+      toast.error(message);
+    } finally {
+      busyDecisionIdsRef.current.delete(key);
+      setDecisionBusyIds((current) => {
+        const next = new Set(current);
+        next.delete(key);
+        return next;
+      });
+    }
+  }, [clearAutoDecision, decisionKey, hospital, selectedHospitalId, toast]);
+
+  useEffect(() => {
+    const ticker = setInterval(() => {
+      const now = Date.now();
+      const next = {};
+      autoDecisionTimersRef.current.forEach((scheduled, key) => {
+        next[key] = Math.max(0, Math.ceil((scheduled.deadline - now) / 1000));
+      });
+      setDecisionCountdowns((current) => {
+        const currentKeys = Object.keys(current);
+        const nextKeys = Object.keys(next);
+        if (currentKeys.length === nextKeys.length && nextKeys.every((key) => current[key] === next[key])) return current;
+        return next;
+      });
+    }, 1000);
+    return () => clearInterval(ticker);
+  }, []);
+
+  useEffect(() => {
+    if (!hospital?.docId || hospital.docId !== selectedHospitalId) return undefined;
+    patients.forEach((patient) => {
+      const key = decisionKey(patient);
+      if (patient.hospitalDecision) {
+        clearAutoDecision(key);
+        return;
+      }
+      if (
+        patient.statusProvided !== true
+        || patient.status !== decisionTriggerStatus()
+        || patient.assignedHospitalId !== hospital.docId
+        || !isRecentPatient(patient.createdAt)
+        || autoDecisionTimersRef.current.has(key)
+        || autoDecisionAttemptedRef.current.has(key)
+        || manualDecisionActionRef.current.has(key)
+      ) return;
+
+      const deadline = Date.now() + AUTO_DECISION_DELAY_MS;
+      const timeoutId = setTimeout(() => {
+        autoDecisionTimersRef.current.delete(key);
+        autoDecisionAttemptedRef.current.add(key);
+        setDecisionCountdowns((current) => ({ ...current, [key]: 0 }));
+        if (patient.assignedHospitalId !== selectedHospitalDocIdRef.current) return;
+        runPatientDecision(patient, 'accept', 'auto');
+      }, AUTO_DECISION_DELAY_MS);
+      autoDecisionTimersRef.current.set(key, { deadline, timeoutId });
+      setDecisionCountdowns((current) => ({ ...current, [key]: AUTO_DECISION_DELAY_MS / 1000 }));
+    });
+    return undefined;
+  }, [clearAutoDecision, decisionKey, hospital, patients, runPatientDecision, selectedHospitalId]);
+
+  useEffect(() => () => {
+    autoDecisionTimersRef.current.forEach((scheduled) => clearTimeout(scheduled.timeoutId));
+    autoDecisionTimersRef.current.clear();
+    autoDecisionAttemptedRef.current.clear();
+    manualDecisionActionRef.current.clear();
+  }, [selectedHospitalId]);
 
   useEffect(() => {
     const storageKey = `lifeline_seen_critical:${selectedHospitalId}`;
@@ -138,7 +349,10 @@ export default function HospitalDashboard() {
     }
   }, [incoming, openIncoming, selectedHospitalId, toast]);
   const activePatient = activeIncoming
-    ? patients.find((patient) => patient.id === activeIncoming.patient.id) || activeIncoming.patient
+    ? (() => {
+      const latest = patients.find((patient) => patient.id === activeIncoming.patient.id) || activeIncoming.patient;
+      return { ...latest, ...(decisionOverrides[decisionKey(latest)] || {}) };
+    })()
     : null;
   const activeAmbulance = activePatient ? incomingAmbulance(activePatient) || activeIncoming?.ambulance : null;
 
@@ -159,14 +373,43 @@ export default function HospitalDashboard() {
     <div className="space-y-6">
       {incoming.length > 0 && (
         <Card className={incoming.some((patient) => newCriticalIds.includes(patient.id)) ? 'border-red-300 bg-red-50 lifeline-critical-arrival' : 'border-amber-200 bg-amber-50'}>
-          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-            <div className="min-w-0">
-              <p className="font-bold text-lifeline-ink">Incoming patient alert · {incoming.length} patient{incoming.length === 1 ? '' : 's'}</p>
-              <p className="mt-1 truncate text-sm text-lifeline-sub">
-                {incoming[0].name && incoming[0].name !== 'Unknown patient' ? incoming[0].name : incoming[0].id} · {severityLabel(incoming[0].severityProvided ? incoming[0].severity : null)} · ETA {formatEta(firstIncomingEta)}
-              </p>
-            </div>
-            <Button size="sm" variant="danger" onClick={() => openIncoming(incoming[0])}>View incoming patient</Button>
+          <div className="space-y-4">
+            <p className="font-bold text-lifeline-ink">Incoming patient alerts · {incoming.length}</p>
+            {incoming.map((patient) => {
+              const key = decisionKey(patient);
+              const displayPatient = { ...patient, ...(decisionOverrides[key] || {}) };
+              const ambulance = incomingAmbulance(patient);
+              const eta = getDistanceEta(
+                patient.eta,
+                ambulance?.eta,
+                ambulance?.locationStale ? null : ambulance,
+                hospital,
+              );
+              return (
+                <div key={patient.docId || patient.id} className="rounded-xl border border-amber-200 bg-white p-3">
+                  <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <p className="truncate font-semibold text-lifeline-ink">
+                        {patient.name && patient.name !== 'Unknown patient' ? patient.name : patient.id}
+                        {' · '}{severityLabel(patient.severityProvided ? patient.severity : null)}
+                      </p>
+                      <p className="mt-1 text-xs text-lifeline-sub">Status: {patient.status} · ETA {formatEta(eta)}</p>
+                    </div>
+                    <Button size="sm" variant="outline" onClick={() => openIncoming(patient, ambulance)}>View patient</Button>
+                  </div>
+                  <IncomingPatientDecisionPanel
+                    patient={displayPatient}
+                    hospital={hospital}
+                    selectedHospitalId={selectedHospitalId}
+                    secondsRemaining={decisionCountdowns[key]}
+                    busy={decisionBusyIds.has(key)}
+                    error={decisionErrors[key]}
+                    onDecision={runPatientDecision}
+                    onNotify={notifyPatientTeam}
+                  />
+                </div>
+              );
+            })}
           </div>
         </Card>
       )}
@@ -246,7 +489,13 @@ export default function HospitalDashboard() {
         patient={activePatient}
         ambulance={activeAmbulance}
         hospital={hospital}
+        selectedHospitalId={selectedHospitalId}
         bloodInventory={blood}
+        secondsRemaining={activePatient ? decisionCountdowns[decisionKey(activePatient)] : undefined}
+        decisionBusy={activePatient ? decisionBusyIds.has(decisionKey(activePatient)) : false}
+        decisionError={activePatient ? decisionErrors[decisionKey(activePatient)] : ''}
+        onDecision={runPatientDecision}
+        onNotify={notifyPatientTeam}
         onClose={() => setActiveIncoming(null)}
       />
     </div>

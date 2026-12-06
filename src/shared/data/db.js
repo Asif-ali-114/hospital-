@@ -306,9 +306,27 @@ function mapPatient(id, data) {
     ambulanceId: asString(pick(data, 'ambulanceId', 'ambulance_id')) || null,
     eta: rawEta == null ? null : asNumber(rawEta, null),
     location: asString(pick(data, 'location', 'pickup_area', 'pickup_address', 'area')),
+    pickupLat: asNumber(
+      pick(data, 'pickupLat', 'pickup_lat') ?? pick(data.pickup || {}, 'latitude', 'lat'),
+      null,
+    ),
+    pickupLng: asNumber(
+      pick(data, 'pickupLng', 'pickup_lng') ?? pick(data.pickup || {}, 'longitude', 'lng', 'lon'),
+      null,
+    ),
+    tripStage: asString(pick(data, 'tripStage', 'trip_stage')),
     status: mapPatientStatus(data),
     statusProvided: Boolean(rawStatus),
     assignedHospitalId: asString(pick(data, 'assignedHospitalId', 'hospital_id', 'hospitalId')) || null,
+    hospitalDecision: asString(pick(data, 'hospitalDecision')) || null,
+    decisionBy: asString(pick(data, 'decisionBy')) || null,
+    decisionReason: asString(pick(data, 'decisionReason')) || null,
+    decidedAt: asString(pick(data, 'decidedAt')) || null,
+    bedType: asString(pick(data, 'bedType')) || null,
+    bedLabel: asString(pick(data, 'bedLabel')) || null,
+    bedAssignedAt: asString(pick(data, 'bedAssignedAt')) || null,
+    bedAssignedBy: asString(pick(data, 'bedAssignedBy')) || null,
+    acknowledgedAt: asString(pick(data, 'acknowledgedAt')) || null,
     assignedBed: pick(data, 'assignedBed', 'assigned_bed') || null,
     assignedICU: asBool(pick(data, 'assignedICU', 'assigned_icu')),
     assignedVentilator: asBool(pick(data, 'assignedVentilator', 'assigned_ventilator')),
@@ -1085,6 +1103,96 @@ export async function dbAllocatePatientBed(patientId, hospitalId, bedId, bedType
       assignedBed: bedId,
       assigned_bed: bedId,
     });
+  });
+}
+
+export async function dbRecordPatientDecision(
+  patientDocId,
+  hospitalId,
+  { action, decisionBy = 'staff', decisionReason = '', preferredBedTypes = [] },
+) {
+  if (!patientDocId || !hospitalId) throw new Error('Patient and hospital IDs are required.');
+  if (!['accept', 'reject'].includes(action)) throw new Error('Unsupported hospital decision.');
+  if (!['staff', 'auto'].includes(decisionBy)) throw new Error('Unsupported decision source.');
+
+  const patientRef = doc(db, firestoreName('patients'), patientDocId);
+  const hospitalRef = doc(db, firestoreName('hospitals'), hospitalId);
+  return runTransaction(db, async (tx) => {
+    const patientSnap = await tx.get(patientRef);
+    if (!patientSnap.exists()) throw new Error('Patient record not found.');
+
+    const patient = patientSnap.data() || {};
+    if (patient.hospitalDecision) {
+      return {
+        applied: false,
+        hospitalDecision: patient.hospitalDecision,
+        decisionBy: patient.decisionBy || null,
+        decisionReason: patient.decisionReason || null,
+        bedType: patient.bedType || null,
+        bedLabel: patient.bedLabel || null,
+      };
+    }
+
+    const assignedHospitalId = asString(pick(patient, 'assignedHospitalId', 'hospital_id', 'hospitalId'));
+    if (assignedHospitalId !== hospitalId) {
+      throw new Error('Patient is not assigned to the selected hospital.');
+    }
+
+    const now = new Date().toISOString();
+    if (decisionBy === 'auto') {
+      const createdAt = pick(patient, 'createdAt', 'created_at');
+      const createdMillis = typeof createdAt === 'number'
+        ? (createdAt < 1e12 ? createdAt * 1000 : createdAt)
+        : Date.parse(createdAt);
+      if (!Number.isFinite(createdMillis) || Date.now() - createdMillis > 15 * 60 * 1000) {
+        throw new Error('Automatic decision skipped because the patient alert is older than 15 minutes.');
+      }
+    }
+
+    let hospitalDecision = decisionBy === 'auto' ? 'auto_rejected' : 'rejected';
+    let reason = decisionReason || (decisionBy === 'auto' ? 'No bed available' : 'Rejected by hospital staff');
+    let bedType;
+    let bedLabel;
+    if (action === 'accept') {
+      const hospitalSnap = await tx.get(hospitalRef);
+      if (!hospitalSnap.exists()) throw new Error('Hospital record not found.');
+      const hospital = mapHospital(hospitalSnap.id, hospitalSnap.data() || {});
+      bedType = preferredBedTypes.find((type) => (
+        ['icu', 'emergency', 'general'].includes(type)
+        && (type === 'icu' ? hospital.availableIcuBeds > 0 : hospital.availableBeds > 0)
+      ));
+      if (bedType) {
+        hospitalDecision = decisionBy === 'auto' ? 'auto_accepted' : 'accepted';
+        reason = decisionBy === 'auto' ? 'Accepted automatically based on bed availability' : 'Accepted by hospital staff';
+        bedLabel = bedType === 'icu' ? 'ICU' : bedType === 'emergency' ? 'Emergency' : 'General';
+      } else if (decisionBy !== 'auto') {
+        throw new Error('No suitable bed is available.');
+      } else {
+        reason = 'No bed available';
+      }
+    }
+
+    const timeline = Array.isArray(patient.timeline) ? patient.timeline : [];
+    const event = hospitalDecision.endsWith('rejected')
+      ? `Patient ${decisionBy === 'auto' ? 'automatically ' : ''}rejected: ${reason}`
+      : `Patient ${decisionBy === 'auto' ? 'automatically ' : ''}accepted; ${bedLabel} bed assigned`;
+    const patch = {
+      hospitalDecision,
+      decisionBy,
+      decisionReason: reason,
+      decidedAt: now,
+      updatedAt: now,
+      timeline: [...timeline, { ts: now, event }],
+    };
+    if (decisionBy === 'staff') patch.acknowledgedAt = now;
+    if (hospitalDecision.endsWith('accepted')) {
+      patch.bedType = bedType;
+      patch.bedLabel = bedLabel;
+      patch.bedAssignedAt = now;
+      patch.bedAssignedBy = decisionBy;
+    }
+    tx.update(patientRef, patch);
+    return { applied: true, hospitalDecision, bedType: bedType || null, bedLabel: bedLabel || null };
   });
 }
 

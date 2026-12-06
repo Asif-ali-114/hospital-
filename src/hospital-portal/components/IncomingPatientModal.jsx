@@ -2,14 +2,11 @@ import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
 import { Activity, AlertTriangle, Ambulance, BedDouble, Clock3, Droplet, Phone, Wind } from 'lucide-react';
 import { Modal } from '../../shared/components/Modal';
 import Button from '../../shared/components/Button';
-import { Input, Select } from '../../shared/components/Field';
-import { useToast } from '../../shared/context/ToastContext';
-import { dbUpdate, dbAllocatePatientBed } from '../../shared/data/db';
-import { createNotification } from '../../shared/data/notify';
 import { haversineKm } from '../../shared/utils/geo';
 import { formatEta, getArrivalEta, getDistanceEta } from '../../shared/utils/eta';
 import { normalizeSeverity, severityLabel } from '../../shared/utils/severity';
 import { getBloodStatus } from '../../shared/data/bloodGroups';
+import IncomingPatientDecisionPanel from './IncomingPatientDecisionPanel';
 
 const LiveHospitalMap = lazy(() => import('./LiveHospitalMap'));
 
@@ -28,24 +25,19 @@ function display(value) {
   return typeof value === 'object' ? JSON.stringify(value) : String(value);
 }
 
-function actionErrorMessage(error, fallback) {
-  if (String(error?.code || '').endsWith('permission-denied')) {
-    return 'Your account is not allowed to save this action';
-  }
-  return error?.message || fallback;
-}
-
 export default function IncomingPatientModal({
   patient,
   ambulance,
   hospital,
+  selectedHospitalId,
   bloodInventory = [],
+  secondsRemaining,
+  decisionBusy = false,
+  decisionError = '',
+  onDecision,
+  onNotify,
   onClose,
 }) {
-  const toast = useToast();
-  const [busy, setBusy] = useState(false);
-  const [bedType, setBedType] = useState(() => normalizeSeverity(patient?.severityProvided ? patient.severity : null) === 'critical' && (hospital?.availableIcuBeds || 0) > 0 ? 'icu' : 'emergency');
-  const [bedNumber, setBedNumber] = useState('');
   const [openedAt] = useState(() => Date.now());
   const etaAtOpen = getArrivalEta(patient?.eta, ambulance?.eta, null);
   const [etaMinutesAtOpen] = useState(() => etaAtOpen?.minutes ?? Number.NaN);
@@ -69,41 +61,6 @@ export default function IncomingPatientModal({
 
   if (!patient) return null;
 
-  const appendAction = async (label, patch = {}) => {
-    setBusy(true);
-    try {
-      const event = { ts: new Date().toISOString(), event: label };
-      await dbUpdate('patients', patient.id, {
-        ...patch,
-        timeline: [...(patient.timeline || []), event],
-      });
-      toast.success(`${label}.`);
-    } catch (error) {
-      toast.error(actionErrorMessage(error, `Could not ${label.toLowerCase()}.`));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const notifyTeam = async () => {
-    setBusy(true);
-    try {
-      await createNotification({
-        scope: 'hospital',
-        type: 'incoming_patient',
-        severity: patient.severity || 'moderate',
-        message: `Prepare for incoming patient ${patient.name && patient.name !== 'Unknown patient' ? patient.name : patient.id}.`,
-        hospital_id: hospital?.docId || hospital?.id,
-        patient_id: patient.id,
-      }, `incoming-team-${String(hospital?.docId || hospital?.id || 'hospital').replace(/[^\w-]/g, '_')}-${String(patient.id).replace(/[^\w-]/g, '_')}`);
-      toast.success('Emergency team notification recorded.');
-    } catch (error) {
-      toast.error(actionErrorMessage(error, 'Could not notify the emergency team.'));
-    } finally {
-      setBusy(false);
-    }
-  };
-
   const availableBeds = Number(hospital?.availableBeds) || 0;
   const availableIcuBeds = Number(hospital?.availableIcuBeds) || 0;
   const bloodCondition = bloodStock == null ? null : getBloodStatus(bloodStock);
@@ -118,7 +75,6 @@ export default function IncomingPatientModal({
     ['oxygenSaturation', patient.spo2 ?? patient.oxygen_saturation],
     ['temperature', patient.temperature],
   ].filter(([, value]) => value != null && value !== ''));
-  const canAssignBed = availableBeds > 0 && bedNumber.trim().length > 0;
   const ambulancePoint = ambulance && Number.isFinite(ambulance.lat) && Number.isFinite(ambulance.lng);
   const distanceAvailable = ambulancePoint && !ambulance.locationStale
     && hospital && Number.isFinite(hospital.lat) && Number.isFinite(hospital.lng);
@@ -201,33 +157,16 @@ export default function IncomingPatientModal({
           )}
         </section>
 
-        <section className="space-y-3 border-t border-lifeline-border pt-4">
-          <div className="flex flex-wrap gap-2">
-            <Button size="sm" variant="success" loading={busy} onClick={() => appendAction('Acknowledged by hospital')}>Acknowledge</Button>
-            <Button size="sm" variant="outline" loading={busy} onClick={notifyTeam}>Notify team</Button>
-            <Button size="sm" variant="danger" loading={busy} onClick={() => appendAction('Rejected / redirect requested', { status: 'cancelled' })}>Reject / Redirect</Button>
-          </div>
-          <div className="grid gap-2 sm:grid-cols-[1fr_1fr_auto]">
-            <Select value={bedType} onChange={(event) => setBedType(event.target.value)} aria-label="Bed type">
-              <option value="icu">ICU</option>
-              <option value="emergency">Emergency</option>
-              <option value="general">General</option>
-            </Select>
-            <Input value={bedNumber} onChange={(event) => setBedNumber(event.target.value)} placeholder="Enter available bed number" aria-label="Bed number" />
-            <Button size="sm" loading={busy} disabled={!canAssignBed} onClick={async () => {
-              setBusy(true);
-              try {
-                await dbAllocatePatientBed(patient.docId || patient.id, hospital?.docId || patient.assignedHospitalId, bedNumber.trim(), bedType);
-                toast.success(`Bed ${bedNumber.trim()} assigned and patient admitted.`);
-              } catch (error) {
-                toast.error(actionErrorMessage(error, 'Could not allocate the bed.'));
-              } finally {
-                setBusy(false);
-              }
-            }}>Assign bed</Button>
-          </div>
-          {availableBeds <= 0 && <p className="text-xs font-semibold text-red-700">No available beds are recorded for this hospital.</p>}
-        </section>
+        <IncomingPatientDecisionPanel
+          patient={patient}
+          hospital={hospital}
+          selectedHospitalId={selectedHospitalId}
+          secondsRemaining={secondsRemaining}
+          busy={decisionBusy}
+          error={decisionError}
+          onDecision={onDecision}
+          onNotify={onNotify}
+        />
       </div>
     </Modal>
   );

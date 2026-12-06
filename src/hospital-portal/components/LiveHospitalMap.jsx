@@ -6,16 +6,29 @@ import Button from '../../shared/components/Button';
 import { haversineKm, interpolatePoint } from '../../shared/utils/geo';
 import { formatEta, getArrivalEta } from '../../shared/utils/eta';
 import { severityLabel } from '../../shared/utils/severity';
-import { loadGoogleMaps, MAPS_CONFIGURED } from '../../shared/utils/maps';
+import {
+  buildOsrmRouteUrl,
+  distanceToRoadMeters,
+  OSRM_FAILURE_COOLDOWN_MS,
+  OSRM_MAX_CONCURRENT_REQUESTS,
+  OSRM_MOVED_REFRESH_METERS,
+  OSRM_OFF_ROUTE_REFRESH_METERS,
+  OSRM_REFRESH_INTERVAL_MS,
+  OSRM_REQUEST_TIMEOUT_MS,
+  parseOsrmRoute,
+  remainingRoadMetrics,
+  remainingRoadPath,
+  resolveOsrmBaseUrl,
+} from '../../shared/utils/osrm';
 import './LiveHospitalMap.css';
 
 const DEFAULT_RADIUS_KM = 10;
 const MAX_AMBULANCES = 30;
+const MAX_ROUTED_AMBULANCES = 3;
+const MARKER_UPDATE_THROTTLE_MS = 10000;
 const STALE_MARKER_COLOR = '#6b7280';
-const ROUTE_REFRESH_DISTANCE_KM = 0.35;
-const ROUTE_REFRESH_INTERVAL_MS = 15000;
-const ROUTE_RETRY_INTERVAL_MS = 60000;
-const EMPTY_ROUTE_PATH = [];
+const OSRM_BASE_URL = import.meta.env.VITE_OSRM_BASE_URL || '';
+const ALLOW_PUBLIC_ROUTING = import.meta.env.VITE_ALLOW_PUBLIC_ROUTING || 'false';
 const AMBULANCE_COLORS = {
   available: '#059669',
   assigned: '#2563eb',
@@ -71,7 +84,7 @@ function makeIcon(kind, color, pulse = false) {
       popupAnchor: [0, -20],
     });
   }
-  const symbol = 'H';
+  const symbol = kind === 'pickup' ? 'P' : 'H';
   return L.divIcon({
     className: 'lifeline-map-div-icon',
     html: `<span class="lifeline-map-marker${pulse ? ' lifeline-map-marker-pulse' : ''}" style="--marker-color:${color}">${symbol}</span>`,
@@ -109,18 +122,11 @@ function animateMarker(entry, target, duration) {
   entry.frameId = requestAnimationFrame(frame);
 }
 
-function remainingRoadPath(path, point) {
-  if (!Array.isArray(path) || path.length < 2) return [];
-  let closestIndex = 0;
-  let closestDistance = Infinity;
-  path.forEach((candidate, index) => {
-    const distance = haversineKm(point, candidate);
-    if (distance < closestDistance) {
-      closestDistance = distance;
-      closestIndex = index;
-    }
-  });
-  return [point, ...path.slice(closestIndex + 1)];
+function pickupPoint(patient) {
+  const pickup = patient?.pickup || {};
+  const lat = Number(patient?.pickupLat ?? patient?.pickup_lat ?? pickup.latitude ?? pickup.lat);
+  const lng = Number(patient?.pickupLng ?? patient?.pickup_lng ?? pickup.longitude ?? pickup.lng ?? pickup.lon);
+  return Number.isFinite(lat) && Number.isFinite(lng) ? { lat, lng } : null;
 }
 
 function updateRouteState(setRoadRoutes, id, patch) {
@@ -130,8 +136,8 @@ function updateRouteState(setRoadRoutes, id, patch) {
     if (
       previous.status === next.status
       && previous.error === next.error
-      && previous.durationText === next.durationText
-      && previous.distanceText === next.distanceText
+      && previous.distanceMeters === next.distanceMeters
+      && previous.durationSeconds === next.durationSeconds
       && previous.path === next.path
     ) return current;
     return { ...current, [id]: next };
@@ -151,8 +157,12 @@ export default function LiveHospitalMap({
   const markersRef = useRef(new Map());
   const routesRef = useRef(new Map());
   const routeRequestsRef = useRef(new Map());
-  const routingServiceRef = useRef(null);
-  const mapsLoaderRef = useRef(null);
+  const routeQueueRef = useRef([]);
+  const activeRouteCountRef = useRef(0);
+  const activeAmbulanceRoutesRef = useRef(new Set());
+  const lastAmbulanceRequestAtRef = useRef(new Map());
+  const routeControllersRef = useRef(new Set());
+  const pumpRouteQueueRef = useRef(() => {});
   const mountedRef = useRef(false);
   const [radiusKm, setRadiusKm] = useState(DEFAULT_RADIUS_KM);
   const [visible, setVisible] = useState({ hospitals: true, ambulances: true, incoming: true });
@@ -181,6 +191,12 @@ export default function LiveHospitalMap({
       routeEntries.forEach((route) => route.remove());
       markerEntries.clear();
       routeEntries.clear();
+      routeQueueRef.current = [];
+      routeControllersRef.current.forEach((controller) => controller.abort());
+      routeControllersRef.current.clear();
+      activeAmbulanceRoutesRef.current.clear();
+      lastAmbulanceRequestAtRef.current.clear();
+      activeRouteCountRef.current = 0;
       routeRequests.clear();
       map.remove();
       mapRef.current = null;
@@ -222,123 +238,183 @@ export default function LiveHospitalMap({
     return { center, otherHospitals, nearbyAmbulances, incoming };
   }, [selectedHospital, hospitals, ambulances, radiusKm, compact]);
 
+  const routePlans = useMemo(() => {
+    if (!mapItems.center) return [];
+    const hospitalId = selectedHospital?.docId || selectedHospital?.id;
+    return mapItems.incoming.slice(0, MAX_ROUTED_AMBULANCES).map(({ ambulance }) => {
+      const patient = ambulance.patient;
+      const pickup = pickupPoint(patient);
+      const tripStage = String(patient?.tripStage || patient?.trip_stage || '').toLowerCase();
+      const goingToPickup = Boolean(pickup && ['to_patient', 'at_patient'].includes(tripStage));
+      const ambulanceId = ambulance.docId || ambulance.id;
+      const origin = goingToPickup ? ambulance : pickup || ambulance;
+      const destination = goingToPickup ? pickup : mapItems.center;
+      const leg = goingToPickup ? 'pickup' : 'hospital';
+      return {
+        ambulance,
+        ambulanceId,
+        patient,
+        hospitalId,
+        pickup,
+        goingToPickup,
+        leg,
+        cacheKey: `${ambulanceId}:${hospitalId}:${leg}`,
+        origin: { lat: origin.lat, lng: origin.lng },
+        destination: { lat: destination.lat, lng: destination.lng },
+        fallbackOrigin: { lat: ambulance.lat, lng: ambulance.lng },
+        fallbackDestination: goingToPickup ? pickup : mapItems.center,
+        routingBaseUrl: resolveOsrmBaseUrl(OSRM_BASE_URL, ALLOW_PUBLIC_ROUTING, patient),
+      };
+    }).filter((plan) => plan.hospitalId && hasPoint(plan.origin) && hasPoint(plan.destination));
+  }, [mapItems.center, mapItems.incoming, selectedHospital]);
+
   useEffect(() => {
-    const incoming = mapItems.incoming;
-    if (!incoming.length) return;
+    const activeKeys = new Set(routePlans.map((plan) => plan.cacheKey));
+    routeQueueRef.current = routeQueueRef.current.filter((job) => {
+      if (activeKeys.has(job.cacheKey)) return true;
+      const record = routeRequestsRef.current.get(job.cacheKey);
+      if (record) record.queued = false;
+      return false;
+    });
 
-    if (!MAPS_CONFIGURED) {
-      incoming.forEach(({ ambulance }) => {
-        updateRouteState(setRoadRoutes, ambulance.docId || ambulance.id, {
-          status: 'unavailable',
-          error: 'Set VITE_GOOGLE_MAPS_API_KEY to enable Google road routing.',
-          path: EMPTY_ROUTE_PATH,
-        });
-      });
-      return;
-    }
+    const pumpQueue = () => {
+      while (
+        mountedRef.current
+        && activeRouteCountRef.current < OSRM_MAX_CONCURRENT_REQUESTS
+      ) {
+        const index = routeQueueRef.current.findIndex((job) => (
+          !activeAmbulanceRoutesRef.current.has(job.ambulanceId)
+        ));
+        if (index < 0) return;
+        const [job] = routeQueueRef.current.splice(index, 1);
+        const record = routeRequestsRef.current.get(job.cacheKey);
+        if (!record || record.inFlight) continue;
 
-    if (!mapsLoaderRef.current) mapsLoaderRef.current = loadGoogleMaps();
-    mapsLoaderRef.current.then((maps) => {
-      if (!mountedRef.current) return;
-      if (!routingServiceRef.current) routingServiceRef.current = new maps.DirectionsService();
-      const service = routingServiceRef.current;
-
-      incoming.forEach(({ ambulance }) => {
-        const id = ambulance.docId || ambulance.id;
-        const origin = { lat: ambulance.lat, lng: ambulance.lng };
-        const destination = { lat: mapItems.center.lat, lng: mapItems.center.lng };
-        const previous = routeRequestsRef.current.get(id);
-        const now = Date.now();
-        const destinationChanged = previous && haversineKm(previous.destination, destination) > 0.02;
-        const movedEnough = !previous || haversineKm(previous.origin, origin) >= ROUTE_REFRESH_DISTANCE_KM;
-        const retryDue = previous?.status === 'unavailable'
-          && now - previous.requestedAt >= ROUTE_RETRY_INTERVAL_MS;
-
-        if (previous?.inFlight) return;
-        if (previous && !destinationChanged && !retryDue) {
-          if (!movedEnough || now - previous.requestedAt < ROUTE_REFRESH_INTERVAL_MS) return;
-        }
-
-        const sequence = (previous?.sequence || 0) + 1;
-        routeRequestsRef.current.set(id, {
-          origin,
-          destination,
-          requestedAt: now,
-          sequence,
-          inFlight: true,
-          status: 'loading',
-        });
-        updateRouteState(setRoadRoutes, id, {
+        record.queued = false;
+        record.inFlight = true;
+        record.lastRequestedAt = Date.now();
+        lastAmbulanceRequestAtRef.current.set(job.ambulanceId, record.lastRequestedAt);
+        record.requestOrigin = job.origin;
+        activeRouteCountRef.current += 1;
+        activeAmbulanceRoutesRef.current.add(job.ambulanceId);
+        const controller = new AbortController();
+        routeControllersRef.current.add(controller);
+        let timedOut = false;
+        const timeout = setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, OSRM_REQUEST_TIMEOUT_MS);
+        updateRouteState(setRoadRoutes, job.cacheKey, {
           status: 'loading',
           error: null,
-          path: previous?.path || [],
+          path: record.path || null,
         });
 
-        service.route({
-          origin,
-          destination,
-          travelMode: maps.TravelMode.DRIVING,
-        }, (result, status) => {
-          const current = routeRequestsRef.current.get(id);
-          if (!mountedRef.current || current?.sequence !== sequence) return;
-          current.inFlight = false;
-          current.status = status === 'OK' ? 'ready' : 'unavailable';
-          if (status !== 'OK') {
-            updateRouteState(setRoadRoutes, id, {
-              status: 'unavailable',
-              error: `Google Directions could not find a road route (${status}).`,
-              path: EMPTY_ROUTE_PATH,
+        fetch(buildOsrmRouteUrl(job.routingBaseUrl, job.origin, job.destination), {
+          signal: controller.signal,
+        })
+          .then((response) => {
+            if (!response.ok) throw new Error(`OSRM returned HTTP ${response.status}.`);
+            return response.json();
+          })
+          .then((payload) => {
+            const route = parseOsrmRoute(payload);
+            if (!mountedRef.current) return;
+            record.path = route.path;
+            record.distanceMeters = route.distanceMeters;
+            record.durationSeconds = route.durationSeconds;
+            record.status = 'ready';
+            record.lastFailedAt = null;
+            updateRouteState(setRoadRoutes, job.cacheKey, {
+              status: 'ready',
+              error: null,
+              path: route.path,
+              distanceMeters: route.distanceMeters,
+              durationSeconds: route.durationSeconds,
             });
-            return;
-          }
-
-          const route = result?.routes?.[0];
-          const leg = route?.legs?.[0];
-          const path = route?.overview_path?.map((point) => ({ lat: point.lat(), lng: point.lng() })) || [];
-          if (path.length < 2) {
-            current.status = 'unavailable';
-            updateRouteState(setRoadRoutes, id, {
+          })
+          .catch(() => {
+            if (!mountedRef.current) return;
+            record.path = null;
+            record.distanceMeters = null;
+            record.durationSeconds = null;
+            record.status = 'unavailable';
+            record.lastFailedAt = Date.now();
+            updateRouteState(setRoadRoutes, job.cacheKey, {
               status: 'unavailable',
-              error: 'Google Directions returned no usable road geometry.',
-              path: EMPTY_ROUTE_PATH,
+              error: timedOut ? 'Road routing timed out.' : 'Road routing failed.',
+              path: null,
+              distanceMeters: null,
+              durationSeconds: null,
             });
-            return;
-          }
-          updateRouteState(setRoadRoutes, id, {
-            status: 'ready',
-            error: null,
-            path,
-            durationText: leg?.duration?.text || null,
-            distanceText: leg?.distance?.text || null,
+          })
+          .finally(() => {
+            clearTimeout(timeout);
+            routeControllersRef.current.delete(controller);
+            activeRouteCountRef.current = Math.max(0, activeRouteCountRef.current - 1);
+            activeAmbulanceRoutesRef.current.delete(job.ambulanceId);
+            record.inFlight = false;
+            pumpRouteQueueRef.current();
           });
-        });
-      });
-    }).catch((error) => {
-      if (!mountedRef.current) return;
-      incoming.forEach(({ ambulance }) => {
-        const id = ambulance.docId || ambulance.id;
-        const previous = routeRequestsRef.current.get(id);
-        routeRequestsRef.current.set(id, {
-          ...previous,
-          origin: { lat: ambulance.lat, lng: ambulance.lng },
-          destination: mapItems.center,
-          requestedAt: Date.now(),
-          inFlight: false,
-          status: 'unavailable',
-        });
-        updateRouteState(setRoadRoutes, id, {
-          status: 'unavailable',
-          error: error?.message || 'Google road routing is unavailable.',
-          path: EMPTY_ROUTE_PATH,
-        });
+      }
+    };
+    pumpRouteQueueRef.current = pumpQueue;
+
+    const now = Date.now();
+    routePlans.forEach((plan) => {
+      let record = routeRequestsRef.current.get(plan.cacheKey);
+      if (!plan.routingBaseUrl) {
+        if (!record || record.status !== 'unavailable' || record.error !== 'Public routing is disabled for this patient.') {
+          record = { ...(record || {}), status: 'unavailable', path: null, error: 'Public routing is disabled for this patient.' };
+          routeRequestsRef.current.set(plan.cacheKey, record);
+          updateRouteState(setRoadRoutes, plan.cacheKey, {
+            status: 'unavailable',
+            error: record.error,
+            path: null,
+          });
+        }
+        return;
+      }
+      if (!record) {
+        record = { path: null, status: null, lastRequestedAt: 0, lastFailedAt: null, inFlight: false, queued: false };
+        routeRequestsRef.current.set(plan.cacheKey, record);
+      }
+      if (record.inFlight || record.queued) return;
+
+      let shouldRequest = !record.status;
+      if (record.path?.length > 1) {
+        const offRoute = distanceToRoadMeters(record.path, plan.ambulance) > OSRM_OFF_ROUTE_REFRESH_METERS;
+        const moved = record.requestOrigin
+          && haversineKm(record.requestOrigin, plan.origin) * 1000 > OSRM_MOVED_REFRESH_METERS;
+        const refreshDue = now - record.lastRequestedAt >= OSRM_REFRESH_INTERVAL_MS;
+        shouldRequest = offRoute || (refreshDue && moved);
+      } else if (record.status === 'unavailable') {
+        shouldRequest = record.lastFailedAt != null
+          && now - record.lastFailedAt >= OSRM_FAILURE_COOLDOWN_MS;
+      }
+      if (!shouldRequest) return;
+      if (record.lastRequestedAt && now - record.lastRequestedAt < OSRM_REFRESH_INTERVAL_MS) return;
+      const lastAmbulanceRequestAt = lastAmbulanceRequestAtRef.current.get(plan.ambulanceId) || 0;
+      if (lastAmbulanceRequestAt && now - lastAmbulanceRequestAt < OSRM_REFRESH_INTERVAL_MS) return;
+
+      record.queued = true;
+      routeQueueRef.current.push({ ...plan });
+      updateRouteState(setRoadRoutes, plan.cacheKey, {
+        status: 'loading',
+        error: null,
+        path: record.path || null,
+        distanceMeters: record.distanceMeters || null,
+        durationSeconds: record.durationSeconds || null,
       });
     });
-  }, [mapItems.incoming, mapItems.center]);
+    pumpQueue();
+  }, [routePlans]);
 
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapItems.center) return;
     const wanted = new Set();
+    const routePlanByAmbulanceId = new Map(routePlans.map((plan) => [plan.ambulanceId, plan]));
     const upsert = (id, point, icon, popupLines, clickHandler, options = {}) => {
       wanted.add(id);
       let entry = markersRef.current.get(id);
@@ -347,6 +423,7 @@ export default function LiveHospitalMap({
         entry = {
           marker,
           point: { lat: point.lat, lng: point.lng },
+          lastMarkerUpdateAt: Date.now(),
           iconKey: icon.options.html,
           popupKey: null,
           clickHandler: null,
@@ -357,16 +434,31 @@ export default function LiveHospitalMap({
       } else {
         const timestamp = timestampMillis(options.updatedAt);
         if (!entry.point || entry.point.lat !== point.lat || entry.point.lng !== point.lng) {
-          if (options.animate && entry.point) {
-            const interval = timestamp && entry.gpsTimestamp && timestamp > entry.gpsTimestamp
-              ? timestamp - entry.gpsTimestamp
-              : 5000;
-            animateMarker(entry, point, Math.max(1000, Math.min(interval, 8000)));
+          const now = Date.now();
+          const throttled = options.animate && entry.point
+            && now - entry.lastMarkerUpdateAt < MARKER_UPDATE_THROTTLE_MS;
+          if (throttled) {
+            entry.pendingPoint = { lat: point.lat, lng: point.lng };
+            if (entry.frameId != null) {
+              const interval = timestamp && entry.gpsTimestamp && timestamp > entry.gpsTimestamp
+                ? timestamp - entry.gpsTimestamp
+                : 5000;
+              animateMarker(entry, point, Math.max(1000, Math.min(interval, 8000)));
+            }
           } else {
-            stopMarkerAnimation(entry);
-            entry.marker.setLatLng([point.lat, point.lng]);
+            if (options.animate && entry.point) {
+              const interval = timestamp && entry.gpsTimestamp && timestamp > entry.gpsTimestamp
+                ? timestamp - entry.gpsTimestamp
+                : 5000;
+              animateMarker(entry, point, Math.max(1000, Math.min(interval, 8000)));
+            } else {
+              stopMarkerAnimation(entry);
+              entry.marker.setLatLng([point.lat, point.lng]);
+            }
+            entry.point = { lat: point.lat, lng: point.lng };
+            entry.lastMarkerUpdateAt = now;
+            entry.pendingPoint = null;
           }
-          entry.point = { lat: point.lat, lng: point.lng };
         }
         if (timestamp) entry.gpsTimestamp = timestamp;
         if (entry.iconKey !== icon.options.html) {
@@ -421,8 +513,21 @@ export default function LiveHospitalMap({
         const isIncoming = mapItems.incoming.some((item) => item.ambulance.id === ambulance.id);
         if (isIncoming && !visible.incoming && !compact) return;
         const id = ambulance.docId || ambulance.id;
-        const route = roadRoutes[id];
+        const plan = routePlanByAmbulanceId.get(id);
+        const route = plan ? roadRoutes[plan.cacheKey] : null;
         const reportedEta = formatEta(getArrivalEta(ambulance.eta, ambulance.patient?.eta, null));
+        const remainingMetrics = route?.status === 'ready' && route.path?.length > 1
+          ? remainingRoadMetrics(route.path, ambulance, route)
+          : null;
+        const fallbackDistance = plan ? haversineKm(ambulance, plan.fallbackDestination) : null;
+        const routeDistance = remainingMetrics && Number.isFinite(remainingMetrics.distanceMeters)
+          ? `${(remainingMetrics.distanceMeters / 1000).toFixed(1)} km`
+          : Number.isFinite(fallbackDistance) ? `${fallbackDistance.toFixed(1)} km (approx.)` : 'Unavailable';
+        const routeEta = remainingMetrics && Number.isFinite(remainingMetrics.durationSeconds)
+          ? formatEta({ minutes: remainingMetrics.durationSeconds / 60, estimated: false })
+          : plan
+            ? formatEta(getArrivalEta(ambulance.eta, ambulance.patient?.eta, fallbackDistance))
+            : reportedEta;
         const lastSeen = ambulance.locationStale
           ? ambulance.lastSeenMinutes == null ? 'Last seen time unknown' : `Last seen ${ambulance.lastSeenMinutes} min ago`
           : null;
@@ -431,8 +536,8 @@ export default function LiveHospitalMap({
           ['Driver', ambulance.driverName || 'Not provided'],
           ['Driver phone', ambulance.driverPhone || 'Not provided'],
           ['Status', lastSeen || statusLabel(ambulance.status)],
-          ['Road distance', route?.status === 'ready' ? route.distanceText : 'Unavailable'],
-          ['Road ETA', route?.status === 'ready' ? route.durationText : 'Unavailable'],
+          ['Route distance', routeDistance],
+          ['ETA', routeEta],
           ['Reported ETA', reportedEta],
           ...(ambulance.patient ? [['Severity', severityLabel(ambulance.patient.severityProvided ? ambulance.patient.severity : null)]] : []),
           ...(ambulance.patient ? [['Patient', ambulance.patient.name || ambulance.patient.id]] : []),
@@ -448,6 +553,16 @@ export default function LiveHospitalMap({
       });
     }
 
+    if (compact || visible.incoming) {
+      routePlans.forEach((plan) => {
+        if (!plan.pickup) return;
+        upsert(`pickup:${plan.ambulanceId}`, plan.pickup, makeIcon('pickup', '#0284c7'), [
+          ['Pickup location', plan.patient.name || plan.patient.id || 'Patient pickup'],
+          ['Trip stage', plan.patient.tripStage || plan.patient.trip_stage || 'Not provided'],
+        ]);
+      });
+    }
+
     markersRef.current.forEach((entry, id) => {
       if (!wanted.has(id)) {
         stopMarkerAnimation(entry);
@@ -458,26 +573,46 @@ export default function LiveHospitalMap({
 
     const routeIds = new Set();
     if (compact || (visible.ambulances && visible.incoming)) {
-      mapItems.incoming.forEach(({ ambulance }) => {
-        const ambulanceId = ambulance.docId || ambulance.id;
-        const roadRoute = roadRoutes[ambulanceId];
-        if (!Array.isArray(roadRoute?.path) || roadRoute.path.length < 2) return;
-        const id = `route:${ambulanceId}`;
-        routeIds.add(id);
-        const positions = remainingRoadPath(roadRoute.path, ambulance);
+      routePlans.forEach((plan) => {
+        const routeState = roadRoutes[plan.cacheKey];
+        const hasRoadPath = Array.isArray(routeState?.path) && routeState.path.length >= 2;
+        const roadPath = hasRoadPath
+          ? remainingRoadPath(routeState.path, plan.ambulance)
+          : null;
+        if (hasRoadPath && roadPath.length < 2) return;
+        const positions = hasRoadPath ? roadPath : [plan.fallbackOrigin, plan.fallbackDestination];
         if (positions.length < 2) return;
+        const id = `route:${plan.cacheKey}`;
+        routeIds.add(id);
+        const approximate = !hasRoadPath;
+        const color = approximate ? '#64748b' : plan.goingToPickup ? '#d97706' : '#dc2626';
+        const dashArray = approximate || plan.goingToPickup ? '8 7' : null;
+        const label = approximate
+          ? 'Approximate route'
+          : plan.goingToPickup ? 'Road route to pickup' : 'Road route to hospital';
         let route = routesRef.current.get(id);
         if (!route) {
           route = L.polyline(positions.map((point) => [point.lat, point.lng]), {
-            color: '#dc2626',
+            color,
             weight: 5,
             opacity: 0.9,
             lineCap: 'round',
             lineJoin: 'round',
+            dashArray,
           }).addTo(map);
           routesRef.current.set(id, route);
         } else {
           route.setLatLngs(positions.map((point) => [point.lat, point.lng]));
+          route.setStyle({ color, dashArray });
+        }
+        if (route.options.routeLabel !== label) {
+          route.unbindTooltip();
+          route.bindTooltip(label, {
+            permanent: true,
+            direction: 'center',
+            className: 'lifeline-route-label',
+          });
+          route.options.routeLabel = label;
         }
       });
     }
@@ -487,19 +622,13 @@ export default function LiveHospitalMap({
         routesRef.current.delete(id);
       }
     });
-  }, [mapItems, roadRoutes, selectedHospital, visible, compact, onIncomingSelect]);
+  }, [mapItems, routePlans, roadRoutes, selectedHospital, visible, compact, onIncomingSelect]);
 
   const centerOnHospital = () => {
     if (mapRef.current && hasPoint(selectedHospital)) mapRef.current.setView([selectedHospital.lat, selectedHospital.lng], 14);
   };
-  const hasIncoming = mapItems.incoming.length > 0;
-  const routeUnavailable = hasIncoming && mapItems.incoming.some(({ ambulance }) => {
-    const status = roadRoutes[ambulance.docId || ambulance.id]?.status;
-    return status === 'unavailable';
-  });
-  const routeLoading = hasIncoming && mapItems.incoming.some(({ ambulance }) => (
-    roadRoutes[ambulance.docId || ambulance.id]?.status === 'loading'
-  ));
+  const routeUnavailable = routePlans.some((plan) => roadRoutes[plan.cacheKey]?.status === 'unavailable');
+  const routeLoading = routePlans.some((plan) => roadRoutes[plan.cacheKey]?.status === 'loading');
 
   return (
     <section className="space-y-3">
@@ -527,13 +656,11 @@ export default function LiveHospitalMap({
         </div>
       )}
       <div ref={elementRef} className="w-full rounded-xl border border-lifeline-border" style={{ height }} role="application" aria-label="OpenStreetMap showing hospital and ambulance locations" />
-      {hasIncoming && (routeUnavailable || routeLoading) && (
+      {routePlans.length > 0 && (routeUnavailable || routeLoading) && (
         <p className={`rounded-lg px-3 py-2 text-xs ${routeUnavailable ? 'bg-amber-50 text-amber-800' : 'bg-slate-50 text-slate-600'}`} role="status">
           {routeUnavailable
-            ? !MAPS_CONFIGURED
-              ? 'Road routes are unavailable. Configure VITE_GOOGLE_MAPS_API_KEY to enable Google Directions; no straight-line route is shown.'
-              : 'A road route is currently unavailable. The ambulance GPS marker remains live; no straight-line route is shown.'
-            : 'Loading road route from Google Directions…'}
+            ? 'An OSRM road route is unavailable. The dashed approximate route remains visible.'
+            : 'Loading OSRM road geometry; a dashed approximate route remains visible.'}
         </p>
       )}
       {!compact && (

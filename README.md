@@ -34,7 +34,9 @@ In Vercel, use the **Vite** framework preset, build command `npm run build`, and
 |---|---|---|
 | `VITE_AI_API_URL` | No | Backend base URL for AI predictions. |
 | `VITE_NOTIFY_API_URL` | No | Backend base URL for external notifications. |
-| `VITE_GOOGLE_MAPS_API_KEY` | No | Enables interactive Google Maps and Google Directions road routes; enable Maps JavaScript API and Directions API. |
+| `VITE_GOOGLE_MAPS_API_KEY` | No | Enables interactive Google Maps in map views that use the Google Maps loader. |
+| `VITE_OSRM_BASE_URL` | No | Optional OSRM endpoint; when set, it is used for every ambulance route. |
+| `VITE_ALLOW_PUBLIC_ROUTING` | No | Set to `true` to use the public OSRM demo server for all patients. Test patients may use it when false. |
 | `VITE_FIREBASE_VAPID_KEY` | No | Enables browser push notifications. |
 | `VITE_RTDB_LOCATION_PATH` | No | Realtime Database GPS path; defaults to `ambulance_locations`. |
 
@@ -45,7 +47,7 @@ In Vercel, use the **Vite** framework preset, build command `npm run build`, and
 |---|---|
 | Dashboard | Live stats (beds, ICU, **ventilators**, blood), hospital-scoped ambulances, **demand-forecast banner** |
 | Bed Management | General, ICU and **ventilator** counts; live-synced; atomic counters (Firestore transactions) |
-| Incoming Patients | Accept / reject / bed / ICU / **ventilator** / status; **blood group + "needs blood"**; driver & patient notified on every decision |
+| Incoming Patients | 10-second accept / reject decision flow; suggested bed type from current hospital capacity; team notification on request |
 | Blood Requests (new) | Create requests linked to patients, **alert compatible donors** (in-app + push/SMS), track responses, mark fulfilled (+ add stock) |
 | Ambulances | **Google Maps** fleet map, **live GPS from Realtime DB**, route + driving ETA, hospital-scoped list |
 | Analytics (new) | Trends, severity, demographics, peak hours, response times, **K-means hotspots**, demand forecast, **CSV export + PDF (print)** |
@@ -55,8 +57,9 @@ In Vercel, use the **Vite** framework preset, build command `npm run build`, and
 ## Honest notes
 - **AI is a rule-based baseline**, clearly labelled as such in the UI and API (`method` field). It is not a trained model.
   Replace `/predict` internals with your trained models; the request/response shape can stay the same.
-- **Live ambulance map** interpolates received GPS positions locally in the browser. Road geometry and driving ETA use Google Directions when `VITE_GOOGLE_MAPS_API_KEY` is configured; without it, the map clearly reports that a road route is unavailable rather than drawing a straight line. **Push / SMS / email** switch on only when their env vars are set; otherwise the UI degrades gracefully
+- **Live ambulance map** interpolates received GPS positions locally in the browser. Incoming ambulance road geometry and remaining ETA use OSRM; requests are cached and limited to at most one per ambulance per minute. A dashed line is explicitly labeled approximate when road geometry is unavailable. **Push / SMS / email** switch on only when their env vars are set; otherwise the UI degrades gracefully
   (maps fall back to "Open in Google Maps" links).
+- Public OSRM routing is opt-in with `VITE_ALLOW_PUBLIC_ROUTING=true`; test patients can use the public demo endpoint when the flag is false. This sends ambulance and pickup coordinates to a third party. Keep the default false for real patient data and use a controlled/self-hosted endpoint through `VITE_OSRM_BASE_URL`.
 - **Driver App contract** — write GPS to Realtime DB: `/ambulance_locations/<ambulanceId> = { lat, lng, heading?, updated_at? }`.
   Give drivers a custom claim `role: "driver"` (see `database.rules.json`).
 - **Donor app contract** — donors append `{ name, donor_id, at }` to `blood_requests/<id>.responses`;
